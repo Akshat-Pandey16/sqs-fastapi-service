@@ -1,405 +1,162 @@
 # SQS FastAPI Service
 
-A microservice application that simulates an order processing system using AWS SQS (via LocalStack), Redis for analytics storage, and FastAPI for REST API endpoints. The system processes orders from an SQS queue, validates them, and stores aggregated statistics in Redis.
+A small demo project. A FastAPI app sends random orders to an SQS queue (run locally with
+LocalStack), a background process consumes and validates them, Redis keeps per-user, global
+and monthly totals, and the API serves those totals.
 
-**The swagger documentation for all apis is present in <host_ip>:9000/docs**
+![Data flow diagram](data_flow.svg)
 
-## Features
+## How it works
 
-- **Order Production**: Generate and send random orders to SQS queue
-- **Order Consumption**: Background consumer process that polls SQS and processes orders
-- **Data Validation**: Validates order data including order ID, user ID, and order value calculations
-- **Analytics Storage**: Stores user-wise, global, and monthly statistics in Redis
-- **REST API**: FastAPI endpoints for querying statistics and managing the system
-- **Logging**: Consumer logs stored in JSONL format for monitoring
+- `POST /produce` generates random orders and sends each one to `orders-queue` with boto3. The
+  queue is created if it does not exist.
+- When the server starts, `main.py` launches the consumer in a separate process
+  (`multiprocessing`). The consumer long-polls the queue and sleeps for
+  `SQS_MESSAGE_PROCESSING_DELAY` seconds when it is empty.
+- An order is rejected if `order_id` does not start with `ORD`, `user_id` does not start with
+  `U`, or `order_value` is missing or not positive. Rejected orders are counted as failed and
+  deleted from the queue. If `order_value` differs from the sum of `quantity * price_per_unit`,
+  the consumer logs the mismatch and uses the computed sum.
+- Accepted orders update Redis, and the message is deleted once all writes succeed. If a Redis
+  write fails, the message stays in the queue and comes back after the visibility timeout.
+  Messages that are not valid JSON are logged and deleted.
+- The consumer logs every step to `sqs-server/consumer_logs.jsonl`, which is cleared when the
+  server starts.
 
-## Prerequisites
+The generator uses six user IDs (`U1000` to `U1005`), six products and 1 to 100 items per order.
+It marks about 20% of orders for one defect: a bad order ID, a bad user ID, a zero value or a
+wrong total. The defect type is drawn twice, independently, so some marked orders get no defect
+and some get two; about 1 in 8 orders ends up rejected.
 
-- Docker and Docker Compose installed
-- Git (for cloning the repository)
+Redis keys:
 
-## Getting Started
+| Key | Type | Contents |
+| --- | --- | --- |
+| `user:{user_id}` | hash | `order_count`, `total_spend`, `failed_order_count` |
+| `user_ranking:total_spend` | sorted set | user IDs scored by total spend |
+| `user_ranking:total_order_count` | sorted set | user IDs scored by order count |
+| `global:stats` | hash | `total_orders`, `total_revenue`, `failed_orders` |
+| `monthly:{YYYY-MM}:user:{user_id}` | hash | `order_count`, `total_spend`, `failed_order_count` |
+| `months:list` | set | months that have data |
 
-### 1. Clone the Repository
+## Run with Docker Compose
+
+You need Docker with Compose, and ports 4566, 6379 and 9000 free.
 
 ```bash
-git clone https://github.com/Akshat-Pandey16/sqs-fastapi-service
+git clone https://github.com/Akshat-Pandey16/sqs-fastapi-service.git
 cd sqs-fastapi-service
+docker compose up -d --build
 ```
 
-### 2. Docker Setup (Make sure the following ports are free)
+This starts LocalStack (SQS only) on port 4566, Redis on 6379 and the API on 9000. The API
+image holds only the Python 3.11 runtime and the dependencies; Compose mounts `./sqs-server`
+into the container as `/app`. The server creates the queue while starting, so it exits until
+LocalStack is ready, and Compose restarts it (`restart: unless-stopped`).
 
-The project uses Docker Compose to orchestrate three services:
-- **LocalStack**: Simulates AWS SQS locally
-- **Redis**: In-memory data store for analytics
-- **SQS Server**: FastAPI application with producer and consumer
-
-#### Start the Services
+Interactive API docs: <http://localhost:9000/docs>.
 
 ```bash
-docker-compose up -d --build
+docker compose ps
+docker compose logs -f sqs-server
+docker compose down
 ```
 
-This command will:
-- Start LocalStack on port `4566`
-- Start Redis on port `6379`
-- Build and start the SQS server on port `9000`
+Try it:
 
-#### Check Service Status
-
-```bash
-docker-compose ps
-```
-
-#### View Logs
-
-```bash
-docker-compose logs -f sqs-server
-```
-
-#### Stop the Services
-
-```bash
-docker-compose down
-```
-
-
-## System Architecture & Flow
-
-![Data Flow Diagram](data_flow.svg)
-
-### Components
-
-1. **Producer** (`producer.py`)
-   - Generates random order data
-   - Sends orders to SQS queue via boto3
-   - 20% of generated orders are intentionally invalid for testing
-
-2. **Consumer** (`consumer.py`)
-   - Runs as a background process
-   - Continuously polls SQS queue for messages
-   - Validates order data
-   - Stores analytics in Redis
-   - Handles failed orders
-
-3. **FastAPI Server** (`main.py`, `api.py`)
-   - REST API endpoints for system interaction
-   - Manages consumer process lifecycle
-   - Provides statistics and analytics queries
-
-4. **Redis Storage**
-   - User-wise statistics (order count, total spend, failed orders)
-   - Global statistics (total orders, revenue, failed orders)
-   - Monthly aggregations per user
-   - User rankings (by spend and order count)
-
-### Detailed Flow
-
-1. **Order Production**
-   - Client sends POST request to `/produce` with order count
-   - Producer generates random orders (valid and invalid)
-   - Orders are sent to SQS queue via LocalStack
-
-2. **Order Consumption**
-   - Consumer process continuously polls SQS queue
-   - Receives messages in batches (configurable)
-   - Validates each order:
-     - Order ID must start with "ORD"
-     - User ID must start with "U"
-     - Order value must be > 0
-     - Calculated order value must match provided value
-   - If validation fails, order is marked as failed
-
-3. **Data Storage**
-   - Valid orders update:
-     - User statistics (order count, total spend)
-     - Global statistics (total orders, revenue)
-     - Monthly aggregations (per user per month)
-     - User rankings (sorted sets for spend and order count)
-   - Failed orders are tracked separately
-
-4. **Data Retrieval**
-   - FastAPI endpoints query Redis for:
-     - User rankings
-     - Individual user stats
-     - Global statistics
-     - Monthly statistics
-
-## API Endpoints
-
-### Base URL
-```
-http://localhost:9000
-```
-
-### Endpoints
-
-#### `GET /api`
-Get API information and available endpoints.
-
-#### `POST /produce`
-Send random orders to the SQS queue.
-
-**Request Body:**
-```json
-{
-  "count": 10
-}
-```
-
-**Response:**
-```json
-{
-  "message": "Successfully sent 10 orders to queue",
-  "orders": [...]
-}
-```
-
-#### `GET /consumer_logs`
-Get the latest 100 consumer logs.
-
-**Response:**
-```json
-{
-  "total_logs": 100,
-  "logs": [...]
-}
-```
-
-#### `DELETE /clear_redis_db`
-Clear all data from Redis database.
-
-**Response:**
-```json
-{
-  "message": "Redis database cleared"
-}
-```
-
-#### `GET /users?limit=10`
-Get user rankings by total spend and order count.
-
-**Query Parameters:**
-- `limit` (optional): Number of top users to return (default: 10)
-
-**Response:**
-```json
-{
-  "total_spend_ranking": [...],
-  "total_order_count_ranking": [...]
-}
-```
-
-#### `GET /users/{user_id}/stats`
-Get statistics for a specific user.
-
-**Response:**
-```json
-{
-  "user_id": "U1001",
-  "order_count": 25,
-  "total_spend": 1250.50,
-  "failed_order_count": 2
-}
-```
-
-#### `GET /stats/global`
-Get global statistics across all orders.
-
-**Response:**
-```json
-{
-  "total_orders": 150,
-  "total_revenue": 75000.00,
-  "failed_orders": 5
-}
-```
-
-#### `GET /stats/monthly/{month}`
-Get monthly statistics for a specific month.
-
-**Path Parameter:**
-- `month`: Format `YYYY-MM` (e.g., `2025-12`)
-
-**Response:**
-```json
-{
-  "month": "2025-12",
-  "total_orders": 50,
-  "total_revenue": 25000.00,
-  "failed_orders": 2,
-  "user_stats": [...]
-}
-```
-
-## Configuration
-
-Configuration is managed through environment variables in `docker-compose.yml`:
-
-- **AWS Settings**: Region, endpoint URL, credentials
-- **SQS Settings**: Queue name, message batch size, wait time, visibility timeout
-- **Redis Settings**: Host, port, database number
-- **FastAPI Settings**: Server port
-
-## Project Structure
-
-```
-sqs-fastapi-service/
-├── docker-compose.yml          # Docker Compose configuration
-├── requirements.txt            # Python dependencies
-├── README.md                   # This file
-└── sqs-server/
-    ├── Dockerfile              # Docker image definition
-    ├── main.py                 # FastAPI application entry point
-    ├── api.py                  # API route handlers
-    ├── producer.py             # SQS message producer
-    ├── consumer.py             # SQS message consumer
-    ├── config.py               # Configuration management
-    ├── schema.py               # Pydantic models
-    ├── logger.py               # Logging utilities
-    └── consumer_logs.jsonl     # Consumer log file
-```
-
-## Development
-
-### Running Locally (Without Docker)
-
-1. Install dependencies:
-```bash
-pip install -r requirements.txt
-```
-
-2. Start LocalStack and Redis using Docker Compose:
-```bash
-docker-compose up -d localstack redis
-```
-
-3. Set environment variables or create a `.env` file
-
-4. Run the FastAPI server:
-```bash
-cd sqs-server
-python main.py
-```
-
-## Testing the System
-
-1. Start the services:
-```bash
-docker-compose up -d
-```
-
-2. Wait for services to be ready (about 10-15 seconds)
-
-3. Send some orders:
 ```bash
 curl -X POST http://localhost:9000/produce \
   -H "Content-Type: application/json" \
   -d '{"count": 20}'
-```
-
-4. Check consumer logs:
-```bash
 curl http://localhost:9000/consumer_logs
-```
-
-5. View user rankings:
-```bash
-curl http://localhost:9000/users?limit=5
-```
-
-6. Check global stats:
-```bash
+curl "http://localhost:9000/users?limit=5"
+curl http://localhost:9000/users/U1001/stats
 curl http://localhost:9000/stats/global
+curl http://localhost:9000/stats/monthly/$(date -u +%Y-%m)   # orders carry the current month
 ```
 
-7. Check userwise stats:
+## API
+
+| Method | Path | Description |
+| --- | --- | --- |
+| GET | `/api` | List of endpoints |
+| POST | `/produce` | Body `{"count": N}` (default 10). Sends N random orders and returns their IDs, values and SQS message IDs. |
+| GET | `/consumer_logs` | The last 100 consumer log entries |
+| DELETE | `/clear_redis_db` | Flushes the Redis database |
+| GET | `/users?limit=10` | Top users by total spend and by order count |
+| GET | `/users/{user_id}/stats` | `order_count`, `total_spend`, `failed_order_count`; 404 for an unknown user |
+| GET | `/stats/global` | `total_orders`, `total_revenue`, `failed_orders` |
+| GET | `/stats/monthly/{YYYY-MM}` | Totals for the month and per-user rows sorted by spend; 404 if the month has no data |
+
+The `/api` response lists the delete route as `/delete_redis_db`; the real path is
+`/clear_redis_db`. On an unexpected error, most endpoints return 500 with `{"error": "..."}`.
+
+## Configuration
+
+`sqs-server/config.py` reads these environment variables. `docker-compose.yml` sets them for
+the container.
+
+| Variable | Default in `config.py` | Value in `docker-compose.yml` |
+| --- | --- | --- |
+| `AWS_REGION` | `ap-south-1` | `ap-south-1` |
+| `AWS_ENDPOINT_URL` | `http://localhost:4566` | `http://localstack:4566` |
+| `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` | dummy values for LocalStack | the same |
+| `SQS_QUEUE_NAME` | `orders-queue` | `orders-queue` |
+| `SQS_MAX_NUMBER_OF_MESSAGES` | `10` | `10` |
+| `SQS_WAIT_TIME_SECONDS` | `5` | `5` |
+| `SQS_VISIBILITY_TIMEOUT` | `30` | `30` |
+| `SQS_MESSAGE_PROCESSING_DELAY` | `1` | `1` |
+| `REDIS_HOST` | `localhost` | `redis` |
+| `REDIS_PORT` | `6379` | `6379` |
+| `REDIS_DB` | `0` | `0` |
+| `FASTAPI_PORT` | `8000` | `9000` |
+
+`config.py` calls `load_dotenv(override=True)`, so a `sqs-server/.env` file overrides these
+variables. That includes the container, which mounts `sqs-server/`.
+
+## Run without Docker
+
 ```bash
-curl http://localhost:9000/users/<user_id>/stats
+pip install -r requirements.txt
+docker compose up -d localstack redis
+cd sqs-server
+python main.py
 ```
 
-8. Check monthly stats:
-```bash
-curl http://localhost:9000/stats/monthly/<month>
+The defaults in `config.py` point at `localhost`, so no `.env` is needed. The server listens on
+port 8000 unless `FASTAPI_PORT` is set. If you copy `sqs-server/.env.example` to `.env`, change
+`SQS_MAX_NUMBER_OF_MESSAGES` from 100 to 10 or less (SQS accepts 1 to 10), and delete the file
+before you start the full Compose stack.
+
+## Project layout
+
+```
+docker-compose.yml   LocalStack, Redis and the API server
+requirements.txt     Python dependencies
+data_flow.svg        the diagram above
+sqs-server/
+├── Dockerfile       python:3.11-slim with the dependencies; the code is mounted at run time
+├── main.py          FastAPI app; starts and stops the consumer process
+├── api.py           routes
+├── producer.py      random orders, sent to SQS
+├── consumer.py      polling, validation, Redis updates
+├── config.py        environment variables
+├── schema.py        request model for /produce
+├── logger.py        JSONL log helpers
+└── .env.example     sample settings for running without Docker
 ```
 
-## Design Decisions & Architecture Rationale
+## Limitations
 
-### Why These Approaches Were Chosen
-
-#### 1. **Background Consumer Process**
-- **Non-blocking**: FastAPI API remains responsive while orders are processed asynchronously
-- **Separation of Concerns**: API layer handles requests while consumer handles message processing
-- **Fault Isolation**: Consumer failures don't crash the API server
-- **Resource Management**: Consumer runs in separate process, allowing independent resource allocation
-
-#### 4. **In-Process Consumer vs Separate Service**
-- **Current Approach**: Consumer runs as a multiprocessing Process within the FastAPI application
-  - **Pros**: Simple deployment, shared configuration, easier development
-  - **Cons**: Coupled lifecycle, single point of failure, limited horizontal scaling
-- **Why This Works**: Suitable for moderate workloads and simplifies initial development
-
-#### 5. **Validation Before Storage**
-- **Data Integrity**: Ensures only valid orders affect analytics and rankings
-- **Error Tracking**: Failed orders are tracked separately, enabling monitoring of data quality issues
-- **Cost Efficiency**: Prevents invalid data from consuming storage and processing resources
-
-#### 6. **Multiple Redis Data Structures**
-- **Hashes for User Stats**: Efficient key-value storage for user-specific metrics
-- **Sorted Sets for Rankings**: Automatic ordering and efficient top-N queries
-- **Sets for Month Tracking**: Fast membership checks for available months
-- **Separate Keys for Different Aggregations**: Enables independent querying and caching strategies
-
-## Scalability Considerations
-
-### Current System Limitations
-
-1. **Single Consumer Process**: Only one consumer processes messages, limiting throughput
-2. **Single Redis Instance**: No replication or sharding, potential bottleneck at high loads
-3. **In-Process Consumer**: Consumer lifecycle tied to API server, limits independent scaling
-4. **LocalStack**: Development tool, not suitable for production workloads
-
-### Scaling Strategies
-
-#### 1. **Horizontal Scaling - API Layer**
-```
-Load Balancer
-    ├── FastAPI Instance 1 (Port 9000)
-    ├── FastAPI Instance 2 (Port 9001)
-    └── FastAPI Instance 3 (Port 9002)
-```
-- **Approach**: Deploy multiple FastAPI instances behind a load balancer
-- **Benefit**: Distributes API request load across multiple servers
-- **Consideration**: Redis remains shared, ensuring consistent analytics across instances
-
-#### 2. **Horizontal Scaling - Consumer Layer**
-```
-SQS Queue
-    ├── Consumer Service 1 (Processes messages)
-    ├── Consumer Service 2 (Processes messages)
-    └── Consumer Service 3 (Processes messages)
-```
-- **Approach**: Deploy multiple independent consumer services
-- **Benefit**: Parallel message processing increases throughput
-- **SQS Feature**: Multiple consumers can poll the same queue; SQS ensures message distribution
-
-
-#### 5. **Message Processing Optimization**
-- **Batch Processing**: Increase `SQS_MAX_NUMBER_OF_MESSAGES` for higher throughput
-- **Parallel Processing**: Use thread pool or async processing within consumer for batch items
-
-
-## Future Enhancements
-
-### 1. **Separate Consumer Service**
-**Current State**: Consumer runs as a process within FastAPI application
-
-**Enhancement**: Deploy consumer as independent microservice
-
-### 2. **Message Processing Enhancements**
-- **Async Processing**: Use asyncio for concurrent message processing within batches
-- **Priority Queues**: Separate queues for high-priority orders
-- **Retry Logic**: Exponential backoff for transient failures
-- **Circuit Breaker**: Prevent cascading failures when Redis is unavailable
-- **Rate Limiting**: Control processing rate to prevent overwhelming downstream systems
-- **Batch Processing**: Batch messages till `SQS_WAIT_TIME_SECONDS`, then process in batch using threadpool for concurrent processing.
+- One consumer process, started by the API server, so the API and the consumer start, stop and
+  scale together.
+- Counting is not idempotent. SQS can deliver a message more than once, and a message whose
+  Redis writes failed partway is processed again from the start, so an order can be counted
+  twice.
+- `GET /stats/monthly/{month}` uses the Redis `KEYS` command, which scans the whole keyspace.
+- There are no automated tests.
+- Local use only: LocalStack, Redis and the API are published without authentication,
+  `DELETE /clear_redis_db` wipes Redis, and the LocalStack container is given the host's Docker
+  socket.
+- `docker-compose.yml` uses untagged images (`localstack/localstack`, `redis:latest`), so a new
+  image release can change behaviour.
