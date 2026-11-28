@@ -18,7 +18,7 @@ async def api_info():
             "endpoints": {
                 "produce": "POST /produce - Send random orders to queue",
                 "consumer_logs": "GET /consumer_logs - Get latest 100 consumer logs",
-                "delete_redis_db": "DELETE /delete_redis_db - Delete Redis database",
+                "clear_redis_db": "DELETE /clear_redis_db - Delete Redis database",
                 "users": "GET /users - Get user ranking",
                 "users/{user_id}/stats": "GET /users/{user_id}/stats - Get user stats",
                 "stats/global": "GET /stats/global - Get global stats",

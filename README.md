@@ -88,8 +88,7 @@ curl http://localhost:9000/stats/monthly/$(date -u +%Y-%m)   # orders carry the 
 | GET | `/stats/global` | `total_orders`, `total_revenue`, `failed_orders` |
 | GET | `/stats/monthly/{YYYY-MM}` | Totals for the month and per-user rows sorted by spend; 404 if the month has no data |
 
-The `/api` response lists the delete route as `/delete_redis_db`; the real path is
-`/clear_redis_db`. On an unexpected error, most endpoints return 500 with `{"error": "..."}`.
+On an unexpected error, most endpoints return 500 with `{"error": "..."}`.
 
 ## Configuration
 
@@ -124,9 +123,8 @@ python main.py
 ```
 
 The defaults in `config.py` point at `localhost`, so no `.env` is needed. The server listens on
-port 8000 unless `FASTAPI_PORT` is set. If you copy `sqs-server/.env.example` to `.env`, change
-`SQS_MAX_NUMBER_OF_MESSAGES` from 100 to 10 or less (SQS accepts 1 to 10), and delete the file
-before you start the full Compose stack.
+port 8000 unless `FASTAPI_PORT` is set. If you copy `sqs-server/.env.example` to `.env`, delete the file before you start the full
+Compose stack.
 
 ## Project layout
 
